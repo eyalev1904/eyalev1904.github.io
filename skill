@@ -1,0 +1,135 @@
+---
+name: recipe-video
+description: Turn a recipe plan (e.g. "Japanese Cheesecake From Just 3 Ingredients") into a cinematic cooking video with realistic close-up shots of hands doing every step, a hero shot of the finished dish, and the narration cut to the picture. Use whenever the user asks for a recipe or cooking video, wants to turn recipe steps into footage, or says the current video is "just slides" or "only background colors".
+---
+
+# Recipe Video
+
+This skill turns a recipe plan into a video that looks filmed: overhead and 45° close-ups of
+hands cracking eggs, folding batter, pulling a golden cake from the oven, then a slow
+**hero shot** of the finished dish. It replaces flat colored slides with AI-generated footage.
+
+Claude can't film anything itself, so the footage comes from a hosted video model.
+The pipeline has four stages, and each one writes files you can check before paying for the next:
+
+```
+plan  ──►  shotlist.json  ──►  keyframes/*.png  ──►  clips/*.mp4  ──►  final.mp4
+(you)      (Claude writes)     (image model)        (video model)     (ffmpeg + narration)
+```
+
+Keyframes are what make the video look like **one kitchen, one cook, one bowl**. The script
+generates a single *style reference* still first, then makes every step's first frame as an
+**edit of that reference**. Each clip is then animated from its keyframe. If you skip
+keyframes and use text-to-video, the counter, hands and bowls change from shot to shot.
+
+## Requirements
+
+- `FAL_KEY` set in the environment. fal.ai hosts Veo, Kling, Seedance and others behind one API.
+  You can swap models in `shotlist.json` without changing code.
+- `pip install fal-client` and `ffmpeg` on PATH.
+- Narration audio: either the per-step files your project already makes, or none (the clip
+  durations from the shot list are used then).
+
+Rough cost with the defaults (Veo 3.1 Fast image-to-video, 8 s clips, no audio): about
+$0.80–1.60 per clip, so roughly $8–15 for a 7–9 shot recipe. **Before stage 3, always tell the
+user the shot count and the estimated cost, and ask before you run it** unless they
+have already approved a budget.
+
+## Workflow
+
+### 1. Write the shot list (Claude does this; no API calls)
+
+Read `references/shot-craft.md` first. It has the camera grammar, the prompt template and
+the rules that keep AI hands from looking wrong. Then turn the recipe plan into
+`shotlist.json`, following `templates/shotlist.example.json`:
+
+- **`style`** is one paragraph that goes into every prompt: the surface (e.g. pale oak or white
+  marble), the light (soft window light from the left), the lens (macro 100mm, shallow depth of
+  field), the hands (e.g. "a woman's hands, short natural nails, no rings, cream linen sleeve")
+  and the color grade. Keep it identical across shots.
+- **`reference_prompt`** is a single still of the empty set with the main props. It becomes the
+  anchor for every keyframe.
+- **`shots[]`**: usually one shot per recipe step, plus 1 opener (ingredients laid out) and
+  1–2 closers (hero reveal and a slice or pull-apart). Each shot has:
+  - `id`, `narration` (the line spoken over it), `narration_audio` (path, optional)
+  - `keyframe_prompt`: the **first frame**, a frozen moment *before* the action
+  - `motion_prompt`: what happens in the next few seconds, with **one action** and one
+    camera move
+  - `camera`: `overhead`, `45deg`, `eye-level` or `macro`
+  - `duration`: seconds of screen time (when there's no narration audio)
+
+Split any step that holds two actions ("whisk the yolks, then fold in the whites") into
+two shots. Video models handle one clear action well and two actions badly.
+
+Show the user the shot list (narration and one-line description per shot) before generating.
+
+### 2. Generate keyframes (cheap, about $0.04 per image)
+
+```bash
+python scripts/generate.py keyframes shotlist.json --out build/
+```
+
+Then **look at every keyframe** (open the PNGs with Read). Check for:
+extra or fused fingers, wrong ingredient color, a prop that appears in the wrong step (a
+finished cake in step 2), text or logos, and a set that has drifted from the reference.
+Regenerate bad ones with `--only shot_03,shot_05`, after tightening the prompt.
+Fixing a still costs cents. Fixing a clip costs dollars.
+
+### 3. Animate clips (the expensive step, so get approval first)
+
+```bash
+python scripts/generate.py estimate shotlist.json     # tell the user this number first
+
+python scripts/generate.py clips shotlist.json --out build/
+```
+
+It submits all clips in parallel (`--concurrency`, default 4), polls the fal queue and
+saves `build/clips/<id>.mp4`. Rerunning skips any clip that already exists, so a crash
+or a single redo (`--only shot_04 --force`) doesn't pay for the whole set again.
+
+Check each clip by grabbing 3 stills (`scripts/assemble.py preview build/`), which writes
+a contact sheet you can Read. Look for hands that morph, liquids that flow upward, and
+food that appears from nowhere. Redo only the clips that fail.
+
+### 4. Assemble
+
+```bash
+python scripts/assemble.py build shotlist.json --out build/final.mp4 \
+    [--music bed.mp3] [--captions] [--title "Japanese Cheesecake" --subtitle "Just 3 ingredients"]
+```
+
+What it does:
+- Fits each clip to its narration line: it slows the clip down (to no less than 0.6× speed)
+  or freezes the last frame, and never cuts the speech off.
+- Joins shots with short crossfades (0.35 s) and gives the hero shot a slow push-in.
+- Mixes narration at full level, the models' ambient audio (sizzle, whisking) at about −18 dB,
+  and optional music at about −22 dB, ducked under the voice.
+- Optionally burns in captions and a title card over the opener.
+- Outputs 1080×1920 (vertical, default) or `--aspect 16:9`.
+
+Then grab stills from the final video, check them, and deliver it.
+
+## Hooking into an existing project
+
+If the project already has a narration/TTS step, write each step's audio path into
+`narration_audio` and let `assemble.py` own the edit. If the project has its own
+renderer (Remotion, MoviePy, etc.), stop after stage 3 and pass the clips in
+`build/clips/` to it in place of the colored backgrounds. Clip order and timing are in
+`build/manifest.json`.
+
+## Swapping models
+
+`shotlist.json → models` holds the endpoint IDs and the name of each input field, because these
+differ between models (Veo takes `image_url`, Kling takes `start_image_url`). See
+`references/models.md` for tested presets. Model names change often, so if an endpoint
+returns 404, check fal.ai/explore for the current version and update the preset. You
+don't need to change any code.
+
+## Quality bar
+
+The video is done when someone scrolling past would believe it was filmed:
+- one consistent set, light and pair of hands throughout
+- every step shows the ingredient actually changing (batter getting glossy, cake rising)
+- the hero shot is the most beautiful frame in the video: steam, a crumb close-up, a slow
+  dolly, garnish, warm grade
+- the narration never starts before its picture and is never cut off
